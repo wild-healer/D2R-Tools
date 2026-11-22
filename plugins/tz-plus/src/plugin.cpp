@@ -64,7 +64,7 @@
 namespace {
 
 constexpr const char* PluginId      = "tz-plus";
-constexpr const char* PluginVersion = "0.0.122";
+constexpr const char* PluginVersion = "0.0.123";
 
 const D2RL::PluginInfo Info {
 	.infoSize    = D2RL::PluginInfoSize,
@@ -3042,11 +3042,15 @@ constexpr int ZoneTemplates[] { 9, 11, 12, 18, 21, 29, 34, 55, 56, 58, 62, 65, 8
 struct ZonePair {
 	int outdoor, dungeon;
 	int outdoorPct = 100, dungeonPct = 100; // density next to act 1's, so every act's areas get about as many monsters
+	int outdoorExtra = 0;                    // % more monsters outdoors, as extra copies of each spawn (where density no longer adds any)
 };
 // One pair per act (0.0.119): Cold Plains + Cave, Rocky Waste + Stony Tomb, Upper Kurast + Sewers, City of the Damned + River of
 // Flame, Frozen Tundra + Glacial Trail (in the game the trail leads to the tundra; here the tundra holds the trail's entrance).
 // Density factors from test runs (0.0.122): act 1 (Hell) ~920 outdoor / ~660 cave; act 2 at x1 got ~580 / ~200.
-constexpr ZonePair ZonePairs[] { { 3, 9 }, { 41, 55, 160, 330 }, { 81, 92 }, { 106, 107 }, { 117, 115 } };
+// 0.0.122 run: act 2 at 7040/8167 got 469 outdoor / 774 tomb: the desert gets no more from density (fewer than at 4400), so
+// it gets extra copies instead (0.0.123).
+constexpr ZonePair ZonePairs[] { { 3, 9 }, { 41, 55, 160, 280, 95 }, { 81, 92 }, { 106, 107 }, { 117, 115 } };
+std::atomic<int>   ZoneOutdoorExtra { 0 }; // the open zone's outdoorExtra
 constexpr int TombDungeon = 55; // Stony Tomb: entered by its down stairs room (HookTombPrev)
 constexpr int Kurast = 81; // act 3: its walls open at fixed spots (top middle, bottom right), so its zones run north to south
 std::atomic<int> KurastLow { 1 }; // drlg +0x864: Upper Kurast's bottom opening is one cell from the right edge when set, else the left
@@ -3816,7 +3820,28 @@ void* HookSpawnCore(void* params) noexcept {
 		}
 	}
 	if (room && ZoneBase.load(std::memory_order_relaxed) > 0) LogZoneSpawn(params, room);
-	return SpawnCoreOrig(params);
+	void* unit = SpawnCoreOrig(params);
+	// The zone's outdoor area: extra copies of a plain spawn (params +0x20 flags 0: room population and groups), ZoneOutdoorExtra %.
+	static thread_local bool     extra = false;
+	static thread_local uint32_t roll  = 0x9E3779B9u ^ GetCurrentThreadId();
+	if (const int pct = ZoneOutdoorExtra.load(std::memory_order_relaxed); unit && pct > 0 && !extra && Field<std::int32_t>(params, 0x20) == 0) {
+		const int level = At<RoomLevelFn>(0x2EFC10)(room), base = ZoneBase.load(std::memory_order_relaxed);
+		if (base > 0 && level >= base && level < base + ZoneSlots && (level - base) % ZoneParts == KindMain) {
+			roll ^= roll << 13, roll ^= roll >> 17, roll ^= roll << 5;
+			int copies = pct / 100 + (static_cast<int>(roll % 100) < pct % 100 ? 1 : 0), made = 0;
+			alignas(16) std::uint8_t copy[0x48]; // the params as far as the core reads them (+0x20 flags and a little more)
+			extra = true;
+			for (int i = 0; i < copies; ++i) {
+				std::memcpy(copy, params, sizeof(copy));
+				if (SpawnCoreOrig(copy)) ++made;
+			}
+			extra = false;
+			static std::atomic<int> tries { 0 }, done { 0 };
+			const int t = tries.fetch_add(copies) + copies, d = done.fetch_add(made) + made;
+			if (copies && (t <= 3 || t % 200 < copies)) Log(false, "zones: outdoor extra spawns: %d of %d made", d, t);
+		}
+	}
+	return unit;
 }
 
 // Preset monsters (D2R+0x50A050 (game, room, preset, x, y, ...): the map's own monsters, camps, superuniques): none in our zones.
@@ -4178,6 +4203,7 @@ void OpenZonePortal(std::uint8_t* game) noexcept {
 	constexpr int  pairs  = static_cast<int>(sizeof(ZonePairs) / sizeof(ZonePairs[0]));
 	const int      choice = ZoneActChoice.load();
 	const ZonePair pair   = ZonePairs[choice > 0 && choice <= pairs ? choice - 1 : static_cast<int>(Mix(state) % pairs)];
+	ZoneOutdoorExtra      = pair.outdoorExtra;
 	const int      tmpl = pair.outdoor, dungeon = pair.dungeon;
 	if (tmpl >= Banks[mode].count || dungeon >= Banks[mode].count || !MazeOf(Banks[mode], dungeon))
 		return SetPortalResult("TZ Plus zones: the level tables have no %d / %d to copy", tmpl, dungeon);
