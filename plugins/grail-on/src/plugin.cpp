@@ -116,7 +116,7 @@ extern "C" const unsigned char grailon_panel_png[], grailon_panel_png_end[], gra
 namespace {
 
 constexpr const char* PluginId      = "grail-on";
-constexpr const char* PluginVersion = "1.2.3-dev-4";
+constexpr const char* PluginVersion = "1.2.3-dev-5";
 
 const D2RL::PluginInfo Info {
 	.infoSize    = D2RL::PluginInfoSize,
@@ -6808,6 +6808,14 @@ void OpenPrepared(unsigned sequence) {
 	const auto result  = PanelApi->openPanel(Context, next.panel);
 	Trace("view opened", index);
 	if (holding && !CursorHasItem()) Say(false, "grailon: the cursor item went when the next view opened");
+	if (result != D2RL::Panels::Result::Success) {
+		// Not open: nothing is committed, the view shown before (if any) stays,
+		// and the grail can be opened again.
+		CloseScrollPanel();
+		Say(true, "grailon: could not open the view (result %u)", static_cast<unsigned>(result));
+		if (previous < 0 || !IsOpen(Views[previous].panel)) ShownView = -1, ViewIsOpen = false;
+		return;
+	}
 	// The new view opens first and the old one closes after, so the window never
 	// disappears between two views. With an item on the cursor the old one stays
 	// open under it until the cursor is empty (closing it may drop the item).
@@ -6819,7 +6827,6 @@ void OpenPrepared(unsigned sequence) {
 	CloseScrollPanel();
 	if (holding && !CursorHasItem()) Say(false, "grailon: the cursor item went when the scroll frames closed");
 	if (Config.timing) Say(false, "grailon: %s view, shown after %llu ms", PreparedNew ? "new" : "cached", static_cast<unsigned long long>(GetTickCount64() - PrepareStart));
-	if (result != D2RL::Panels::Result::Success) Say(true, "grailon: could not open the view (result %u)", static_cast<unsigned>(result));
 	next.opened = true;
 	next.loaded = true;
 	next.used   = ++UseClock;
@@ -10234,6 +10241,14 @@ void __cdecl Dump(const D2RL::PluginContext* context, void*) noexcept {
 // Item Roll Ranges on top of them) keep working under them.
 
 namespace Game {
+// The tooltip's action lines ("Left click to equip"...) for the grid's
+// hovered item (widget, GameString* out, item), called by ShowTooltip: they
+// test where the item could go, and for a grail copy (in no inventory) that
+// asks the game for a native inventory grid of the player's size, which
+// clashes with the loader's grid of the grail page (rolled back on the next
+// scroll: the grail panel then never opens again).
+constexpr std::uint64_t  ActionText = 0x2C4E00;
+constexpr std::uint8_t   ActionTextBytes[] { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
 constexpr std::uint64_t  ShowTooltip = 0x2C3C30; // InventoryGridWidget: the tooltip of its hovered item (widget, item)
 constexpr std::uint8_t   ShowTooltipBytes[] { 0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xC0, 0xFD, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x40, 0x03, 0x00, 0x00 };
 constexpr std::uint64_t  TooltipSlot = 0x3E2AF58; // D2RCore thunk pointer: an item's tooltip text (D2RCore BuildItemTooltipWithStatRanges)
@@ -10261,6 +10276,7 @@ struct GameString {
 using TooltipFn     = GameString* (*)(GameString*, void*, void*, void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, void*) noexcept;
 using CompareFn     = GameString* (*)(GameString*, int) noexcept;
 using ShowTooltipFn = void (*)(void* widget, void* item) noexcept;
+using ActionTextFn  = void* (*)(void* widget, GameString* out, void* item) noexcept;
 using StrcatFn      = int (*)(char*, std::uint64_t, const char*) noexcept;
 using GetUnitFn     = void* (*)(std::uint32_t id, int type) noexcept;
 using IndexFn       = std::uint32_t (*)() noexcept;
@@ -10282,6 +10298,7 @@ int   RunewordFlagOn(std::uint32_t runtimeId) {
 TooltipFn      Tooltip {};
 CompareFn      Compared {};
 ShowTooltipFn  ShowTooltip {};
+ActionTextFn   ActionText {};
 StrcatFn       Strcat {};
 StatFn         ReadStat {};
 
@@ -10858,7 +10875,7 @@ void PeekTooltip(void* widget) {
 			}
 		}
 	}
-	if (!ShowTooltip) return;
+	if (!ShowTooltip || !ActionText) return;
 	// The grid reads an item's cell from its path (unit+0x38) unchecked.
 	if (!copy || !*reinterpret_cast<void* const*>(static_cast<const std::uint8_t*>(copy) + 0x38) || CursorHasItem()) return;
 	// The grid shows the text it keeps for its hovered item (widget+0x558, a
@@ -11144,6 +11161,12 @@ const char* HookResolve(const StringKey* key, void* a, void* b, void* c) noexcep
 	return Resolve(key, a, b, c);
 }
 
+// A grail copy's tooltip (PeekTooltip) has no action lines.
+void* HookActionText(void* widget, GameString* out, void* item) noexcept {
+	if (PeekCellOn && out) return EmptyText(out);
+	return ActionText(widget, out, item);
+}
+
 void HookShowTooltip(void* widget, void* item) noexcept {
 	// The grid hovers a picture tile's copy too, now and then, with its own
 	// text: a second tooltip that flashes over PeekTooltip's.
@@ -11226,6 +11249,12 @@ void InstallComparison() {
 		Problem(false, "grailon: could not hook the item tooltips (another plugin may hook them); no comparison");
 		CompareOn = false;
 		return;
+	}
+	// Without the action lines hook, stored items show no tooltip (PeekTooltip).
+	if (std::memcmp(reinterpret_cast<const void*>(Base + Game::ActionText), Game::ActionTextBytes, sizeof(Game::ActionTextBytes)) != 0
+	    || !Context->InstallInlineHook(Game::ActionText, Game::ActionTextBytes, sizeof(Game::ActionTextBytes), &HookActionText, &ActionText) || !ActionText) {
+		ActionText = nullptr;
+		Problem(false, "grailon: could not hook the tooltips' action lines; stored items show no tooltip");
 	}
 	// The tooltip builder D2RCore puts behind the game's thunk pointer, for the copy's text.
 	Tooltip = *reinterpret_cast<TooltipFn*>(Base + Game::TooltipSlot);
