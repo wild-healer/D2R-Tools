@@ -23,6 +23,7 @@ Download it from the [D2RLoader Hub](https://d2rloader.net/hub/plugins/wild-heal
 | --- | --- | --- |
 | `enabled` | `true` | Off: no button or panel, and charms in the normal inventory give their bonuses again. Charms left in the charm inventory stay there, without bonuses. |
 | `inventory_charms` | `false` | On: charms in the normal inventory give their bonuses too. |
+| `starting_charms` | `true` | A new character's first game (level 1, no experience) moves the charms of the normal inventory into the charm inventory, where they fit (for mods that give a starting charm). |
 | `columns` | `10` | Width of the charm inventory in cells, 1 to 10. |
 | `rows` | `4` | Height of the charm inventory in cells, 1 to 12. Take the charms out of the cells you remove before making it smaller (I Hate TOMLs refuses the change otherwise). |
 

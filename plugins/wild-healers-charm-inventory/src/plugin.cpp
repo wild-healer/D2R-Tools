@@ -10,6 +10,8 @@
 //   - every setting applies at once, from the config or I Hate TOMLs.
 // Every window part comes from the D2R GUI library (lib/d2r-gui).
 #include <d2r_gui/page_host_api.h>
+#include <D2RLPlugin/data_tables.h>
+#include <D2RLPlugin/lifecycle_events.h>
 #include "i_hate_tomls_client.h"
 
 #include <d2r_gui.h>
@@ -35,7 +37,7 @@ namespace Gui  = D2RGui;
 namespace App  = D2RGui::App;
 
 constexpr const char* PluginId      = "wild-healers-charm-inventory";
-constexpr const char* PluginVersion = "1.1.3";
+constexpr const char* PluginVersion = "1.1.3-dev-1";
 
 const D2RL::PluginInfo Info {
 	.infoSize    = D2RL::PluginInfoSize,
@@ -416,6 +418,258 @@ auto __cdecl OnItemClick(const D2RL::PluginContext*, const Clicks::ItemInteracti
 	return Clicks::Decision::Consume;
 }
 
+// ---- starting charms ----
+// A mod can give new characters a charm (charstats.txt starting items), which
+// the game puts in the normal inventory. With starting_charms on, a new
+// character's first game (character level 1, no experience) moves the charms
+// of its normal inventory into the charm inventory, where there is room. The
+// moves go through the host's item requests, so a joined TCP/IP player is
+// served by the hosting game.
+
+namespace Tables = D2RL::DataTables;
+
+std::atomic<bool> StartingCharms { true };
+const D2RL::DataTableService* TableApi {};
+
+// Item classes (Items rows) that are charms, with their size; read on every
+// table load (game thread), read on the UI thread. Row layout as Player Page
+// Host reads it (Steam 3.3.94995): ItemTypes rows 232 bytes (code +0, equiv
+// +4 +6), Items rows 448 bytes (types +302 +304). invwidth/invheight are
+// found by known items.
+struct CharmSize {
+	std::uint8_t w, h;
+};
+SRWLOCK                CharmClassLock = SRWLOCK_INIT;
+std::vector<CharmSize> CharmClasses; // by class; w 0: not a charm
+
+std::uint32_t PackCode(const char* text) noexcept {
+	std::uint32_t code = 0;
+	for (int i = 0; i < 4; ++i) code |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(text[i] ? text[i] : ' ')) << (i * 8);
+	return code;
+}
+
+// The offset of invwidth (invheight follows) in an Items row, -1 if unknown.
+int FindSizeOffset(Tables::Bank bank) noexcept {
+	struct Probe {
+		const char*  code;
+		std::uint8_t w, h;
+	};
+	constexpr Probe probes[] { { "hax", 1, 3 }, { "axe", 2, 3 }, { "2hs", 1, 4 }, { "cap", 2, 2 }, { "lbl", 2, 1 }, { "amu", 1, 1 }, { "box", 2, 2 }, { "cm1", 1, 1 }, { "cm2", 1, 2 }, { "cm3", 1, 3 } };
+	std::vector<const std::uint8_t*> rows;
+	std::uint32_t                    rowSize = 0;
+	for (const auto& probe : probes) {
+		bool found = false;
+		for (const std::uint32_t packed : { PackCode(probe.code), Tables::MakeFourCC(probe.code[0], probe.code[1], probe.code[2]) }) {
+			Tables::RowView view { .structSize = Tables::RowViewSize };
+			if (TableApi->findRowByCode(Context, bank, Tables::TableId::Items, packed, &view) == Tables::Result::Success && view.row && view.rowSize) {
+				rows.push_back(static_cast<const std::uint8_t*>(view.row)), rowSize = view.rowSize, found = true;
+				break;
+			}
+		}
+		if (!found) return -1;
+	}
+	int at = -1, matches = 0;
+	for (std::uint32_t o = 0; o + 1 < rowSize; ++o) {
+		bool all = true;
+		for (std::size_t i = 0; all && i < rows.size(); ++i) all = rows[i][o] == probes[i].w && rows[i][o + 1] == probes[i].h;
+		if (all) at = static_cast<int>(o), ++matches;
+	}
+	return matches == 1 ? at : -1;
+}
+
+void ReadCharmClasses() noexcept {
+	if (!TableApi) return;
+	constexpr std::uint32_t TypeRowSize = 232, ItemRowSize = 448;
+	constexpr int           TypeEquiv1 = 4, TypeEquiv2 = 6, ItemType1 = 302, ItemType2 = 304;
+	const auto              bank  = Tables::Bank::Rotw;
+	Tables::TableView       types { .structSize = Tables::TableViewSize }, items { .structSize = Tables::TableViewSize };
+	if (TableApi->getTable(Context, bank, Tables::TableId::ItemTypes, &types) != Tables::Result::Success || TableApi->getTable(Context, bank, Tables::TableId::Items, &items) != Tables::Result::Success
+	    || !types.rows || !items.rows || types.rowSize != TypeRowSize || items.rowSize != ItemRowSize) {
+		Log(true, "starting charms: the item tables can't be read on this build: starting charms stay in the inventory");
+		return;
+	}
+	const int sizeAt = FindSizeOffset(bank);
+	if (sizeAt < 0) {
+		Log(true, "starting charms: item sizes not found in the item table: starting charms stay in the inventory");
+		return;
+	}
+	const auto* typeRows = static_cast<const std::uint8_t*>(types.rows);
+	const auto* itemRows = static_cast<const std::uint8_t*>(items.rows);
+	const auto  field    = [](const std::uint8_t* row, int at) { std::uint16_t v; std::memcpy(&v, row + at, 2); return v; };
+	std::vector<CharmSize> built(items.rowCount, CharmSize { 0, 0 });
+	int                    count = 0;
+	for (std::uint32_t c = 0; c < items.rowCount; ++c) {
+		const auto*                row = itemRows + static_cast<std::size_t>(c) * ItemRowSize;
+		std::vector<std::uint16_t> todo { field(row, ItemType1), field(row, ItemType2) }, seen;
+		bool                       charm = false;
+		while (!todo.empty() && !charm && seen.size() < 32) {
+			const auto k = todo.back();
+			todo.pop_back();
+			if (!k || k >= types.rowCount || std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
+			seen.push_back(k);
+			const auto* type = typeRows + static_cast<std::size_t>(k) * TypeRowSize;
+			charm            = !std::memcmp(type, "char", 4);
+			todo.push_back(field(type, TypeEquiv1)), todo.push_back(field(type, TypeEquiv2));
+		}
+		const std::uint8_t w = row[sizeAt], h = row[sizeAt + 1];
+		if (charm && w >= 1 && h >= 1 && w <= MaxColumns && h <= MaxRows) built[c] = { w, h }, ++count;
+	}
+	AcquireSRWLockExclusive(&CharmClassLock);
+	CharmClasses = std::move(built);
+	ReleaseSRWLockExclusive(&CharmClassLock);
+	Log(false, "starting charms: %d charm items known", count);
+}
+
+CharmSize CharmClass(std::uint32_t classId) {
+	AcquireSRWLockShared(&CharmClassLock);
+	const CharmSize size = classId < CharmClasses.size() ? CharmClasses[classId] : CharmSize { 0, 0 };
+	ReleaseSRWLockShared(&CharmClassLock);
+	return size;
+}
+
+// The game's stat total (unit, stat, layer). Checked from byte 10 on (another
+// plugin may patch its first bytes).
+constexpr std::uint64_t GetStatRva = 0x2F5020;
+constexpr std::uint8_t  GetStatTail[] { 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x20 };
+constexpr int           LevelStat = 12, ExperienceStat = 13;
+using GetStatFn = int (*)(void* unit, int stat, int layer) noexcept;
+
+struct StartingMove {
+	std::uint32_t id;
+	int           x, y; // area cell
+};
+struct StartingSearch {
+	PageHost::AreaInfo        area;
+	std::vector<std::uint8_t> used; // area cells
+	std::vector<std::int32_t> uniques; // unique records in the area
+	std::vector<Items::ItemInfo> outside; // inventory charms
+};
+
+auto __cdecl FindStarting(const D2RL::PluginContext*, const Items::ItemInfo* item, void* user) noexcept -> D2RL::Inventory::IterationAction {
+	auto&       s = *static_cast<StartingSearch*>(user);
+	const auto& a = s.area;
+	const auto  size = CharmClass(item->classId);
+	if (item->container == Items::ItemContainer::Inventory) {
+		if (size.w) s.outside.push_back(*item);
+	} else if (item->container == Items::ItemContainer::CustomPage && item->x >= a.x && item->y >= a.y && item->x < a.x + static_cast<std::int32_t>(a.width) && item->y < a.y + static_cast<std::int32_t>(a.height)) {
+		const int w = size.w ? size.w : 1, h = size.h ? size.h : 3; // anything unknown: the tallest charm
+		for (int y = item->y - a.y; y < item->y - a.y + h && y < static_cast<int>(a.height); ++y)
+			for (int x = item->x - a.x; x < item->x - a.x + w && x < static_cast<int>(a.width); ++x) s.used[y * a.width + x] = 1;
+		if (item->quality == Items::Quality::Unique) s.uniques.push_back(item->qualityRecordId);
+	}
+	return D2RL::Inventory::IterationAction::Continue;
+}
+
+std::vector<StartingMove> StartingQueue;
+int                       StartingMoved = 0;
+
+void MoveNextStarting();
+
+void __cdecl StartingMoveDone(void*, const PageHost::RequestAnswer* answer) noexcept {
+	if (!answer || answer->result != PageHost::Result::Success) {
+		Log(true, "starting charms: a move failed (result %u, item result %u): the rest stay in the inventory", answer ? static_cast<unsigned>(answer->result) : 0U, answer ? answer->itemResult : 0U);
+		StartingQueue.clear();
+		return;
+	}
+	++StartingMoved;
+	MoveNextStarting();
+}
+
+// UI thread: one request at a time, the next when the last is done.
+void MoveNextStarting() {
+	if (StartingQueue.empty()) {
+		if (StartingMoved) Log(false, "starting charms: %d moved into the charm inventory", StartingMoved);
+		return;
+	}
+	const StartingMove move = StartingQueue.front();
+	StartingQueue.erase(StartingQueue.begin());
+	const Items::ItemDestination where { .structSize = Items::ItemDestinationRequiredSize, .container = Items::ItemContainer::CustomPage, .placement = Items::Placement::Exact,
+		                                 .x = static_cast<std::uint32_t>(move.x), .y = static_cast<std::uint32_t>(move.y) };
+	if (const auto asked = Host->requestMoveItem(Area, move.id, &where, StartingMoveDone, nullptr); asked != PageHost::Result::Success) {
+		Log(true, "starting charms: the host refused a move (result %u): the rest stay in the inventory", static_cast<unsigned>(asked));
+		StartingQueue.clear();
+	}
+}
+
+enum class StartingStep { Done, Later };
+
+// UI thread. Later: the game or the host isn't ready yet.
+StartingStep CheckStartingCharms() {
+	if (!StartingCharms.load() || !Enabled.load() || !Inventory || !Area || !Host || !PageHost::HasRequests(Host)) return StartingStep::Done;
+	if (!StartingQueue.empty()) return StartingStep::Done;
+	const auto where = Host->itemsWhere();
+	if (where == PageHost::ItemsWhere::Unknown) return StartingStep::Later;
+	if (where == PageHost::ItemsWhere::RemoteNoHost) return StartingStep::Done;
+	static GetStatFn getStat = nullptr;
+	if (!getStat) {
+		if (!Base || !LocalIndex || !PlayerUnit || !Gui::Readable(Base + GetStatRva + 10, sizeof(GetStatTail)) || std::memcmp(reinterpret_cast<const void*>(Base + GetStatRva + 10), GetStatTail, sizeof(GetStatTail)) != 0) {
+			Log(true, "starting charms: this game build's stat lookup isn't the expected one: starting charms stay in the inventory");
+			StartingCharms.store(false);
+			return StartingStep::Done;
+		}
+		getStat = reinterpret_cast<GetStatFn>(Base + GetStatRva);
+	}
+	void* const unit = PlayerUnit(LocalIndex());
+	D2RL::PlayerHandle player {};
+	if (!unit || Inventory->getLocalPlayer(Context, &player) != D2RL::Inventory::Result::Success || !player) return StartingStep::Later;
+	const int level = getStat(unit, LevelStat, 0), experience = getStat(unit, ExperienceStat, 0);
+	if (level > 1 || experience > 0) return StartingStep::Done;
+	if (level < 1) return StartingStep::Later; // stats not in yet
+	StartingSearch search { .area = { .structSize = sizeof(PageHost::AreaInfo) } };
+	if (Host->getAreaInfo(Area, &search.area) != PageHost::Result::Success || search.area.x < 0 || !search.area.width || !search.area.height) return StartingStep::Done;
+	search.used.assign(static_cast<std::size_t>(search.area.width) * search.area.height, 0);
+	const D2RL::Inventory::ItemFilter filter { .structSize = sizeof(D2RL::Inventory::ItemFilter),
+		                                       .containerMask = Items::ContainerBit(Items::ItemContainer::Inventory) | Items::ContainerBit(Items::ItemContainer::CustomPage) };
+	if (Inventory->forEachInventoryItem(Context, player, &filter, FindStarting, &search) != D2RL::Inventory::Result::Success) return StartingStep::Done;
+	if (search.outside.empty()) return StartingStep::Done;
+	const int W = static_cast<int>(search.area.width), H = static_cast<int>(search.area.height);
+	int       left = 0;
+	for (const auto& item : search.outside) {
+		if (item.quality == Items::Quality::Unique && std::find(search.uniques.begin(), search.uniques.end(), item.qualityRecordId) != search.uniques.end()) {
+			++left;
+			continue;
+		}
+		const auto size = CharmClass(item.classId);
+		bool       placed = false;
+		for (int x = 0; x + size.w <= W && !placed; ++x)
+			for (int y = 0; y + size.h <= H && !placed; ++y) {
+				bool free = true;
+				for (int j = y; j < y + size.h && free; ++j)
+					for (int i = x; i < x + size.w && free; ++i) free = !search.used[j * W + i];
+				if (!free) continue;
+				for (int j = y; j < y + size.h; ++j)
+					for (int i = x; i < x + size.w; ++i) search.used[j * W + i] = 1;
+				if (item.quality == Items::Quality::Unique) search.uniques.push_back(item.qualityRecordId);
+				StartingQueue.push_back({ item.runtimeId, x, y });
+				placed = true;
+			}
+		if (!placed) ++left;
+	}
+	Log(false, "starting charms: new character, %zu charm(s) in the inventory, %zu to move%s", search.outside.size(), StartingQueue.size(), left ? " (the rest don't fit or are a second copy of a unique)" : "");
+	StartingMoved = 0;
+	MoveNextStarting();
+	return StartingStep::Done;
+}
+
+// Tried every frame for up to 15 seconds after the local player is ready
+// (the host learns where items are made a few seconds after a game starts).
+std::uint64_t StartingGeneration {};
+ULONGLONG     StartingUntil {};
+
+void TryStartingCharms(std::uint64_t generation) {
+	if (generation != StartingGeneration) return;
+	if (CheckStartingCharms() == StartingStep::Done || GetTickCount64() > StartingUntil) return;
+	(void)Gui::RunOnUi([generation] { TryStartingCharms(generation); });
+}
+
+void __cdecl OnPlayerReady(const D2RL::PluginContext*, const D2RL::Lifecycle::GameplayEvent* event, void*) noexcept {
+	if (!event || event->kind != D2RL::Lifecycle::GameplayEventKind::LocalPlayerReady) return;
+	StartingGeneration = event->sessionGeneration;
+	StartingUntil      = GetTickCount64() + 15000;
+	StartingQueue.clear();
+	TryStartingCharms(event->sessionGeneration);
+}
+
 
 void SendLayout() {
 	if (LastLayout.empty() || !Area || !Host) return;
@@ -443,6 +697,7 @@ bool Join() {
 }
 
 void __cdecl AfterAllLoaded(const D2RL::PluginContext*, const D2RL::Lifecycle::DataTablesLoadedEvent*, void*) noexcept {
+	ReadCharmClasses(); // every table load
 	static bool done = false;
 	if (done) return;
 	done = true;
@@ -607,6 +862,11 @@ bool Apply(const std::string& key, const std::string& value, bool live, std::str
 		InventoryCharms.store(value == "true");
 		return true;
 	}
+	if (key == "starting_charms") {
+		if (value != "true" && value != "false") return error = "true or false", false;
+		StartingCharms.store(value == "true");
+		return true;
+	}
 	if (key == "columns" || key == "rows") {
 		int number = 0;
 		if (!ParseInt(value, 1, key == "columns" ? MaxColumns : MaxRows, number, error)) return false;
@@ -620,6 +880,7 @@ bool Apply(const std::string& key, const std::string& value, bool live, std::str
 std::string ValueOf(const std::string& key) {
 	if (key == "enabled") return Enabled.load() ? "true" : "false";
 	if (key == "inventory_charms") return InventoryCharms.load() ? "true" : "false";
+	if (key == "starting_charms") return StartingCharms.load() ? "true" : "false";
 	if (key == "columns") return std::to_string(Columns);
 	if (key == "rows") return std::to_string(Rows);
 	return {};
@@ -640,6 +901,11 @@ enabled = )" + ValueOf("enabled") + R"(
 
 # true: charms in the normal inventory give their bonuses too.
 inventory_charms = )" + ValueOf("inventory_charms") + R"(
+
+# true: a new character's first game (level 1, no experience) moves the
+# charms of the normal inventory into the charm inventory, where they fit
+# (for mods that give a starting charm).
+starting_charms = )" + ValueOf("starting_charms") + R"(
 
 # Size of the charm inventory in cells. columns 1 to 10, rows 1 to 12.
 # Take the charms out of the cells you remove before making it smaller.
@@ -692,6 +958,11 @@ key = "inventory_charms"
 type = "bool"
 label = "Inventory charms give bonuses"
 note = "Charms in the normal inventory give their bonuses too."
+[[setting]]
+key = "starting_charms"
+type = "bool"
+label = "Starting charms in the charm inventory"
+note = "A new character's first game (level 1, no experience) moves the charms of the normal inventory into the charm inventory, where they fit."
 [[setting]]
 key = "columns"
 type = "int"
@@ -749,12 +1020,15 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	if (context->QueryService(&CommApi) != D2RL::ServiceQueryResult::Success) CommApi = nullptr;
 	if (context->QueryService(&Inventory) != D2RL::ServiceQueryResult::Success) Inventory = nullptr;
 	if (context->QueryService(&ItemApi) != D2RL::ServiceQueryResult::Success) ItemApi = nullptr;
+	if (context->QueryService(&TableApi) != D2RL::ServiceQueryResult::Success) TableApi = nullptr;
 	if (!Inventory || !ItemApi) Log(true, "no inventory or item service: unique charms aren't limited to one each");
 	(void)Join(); // the host loads first (its DLL name sorts first); else after every plugin has loaded
 	if (const D2RL::LifecycleService* lifecycle = nullptr; context->QueryService(&lifecycle) == D2RL::ServiceQueryResult::Success && lifecycle) {
 		const D2RL::Lifecycle::DataTablesLoadedListener listener { .structSize = D2RL::Lifecycle::DataTablesLoadedListenerSize, .callback = AfterAllLoaded };
 		D2RL::Lifecycle::ListenerHandle                 handle {};
 		(void)lifecycle->registerDataTablesLoadedListener(context, &listener, &handle);
+		const D2RL::Lifecycle::GameplayEventListener ready { .structSize = D2RL::Lifecycle::GameplayEventListenerSize, .kind = D2RL::Lifecycle::GameplayEventKind::LocalPlayerReady, .callback = OnPlayerReady };
+		if (lifecycle->registerGameplayEventListener(context, &ready, &handle) != D2RL::Lifecycle::Result::Success) Log(true, "could not listen for the player joining a game: starting charms stay in the inventory");
 	}
 	if (const D2RL::ItemInteractionService* clicks = nullptr; context->QueryService(&clicks) == D2RL::ServiceQueryResult::Success && clicks) {
 		const Clicks::ItemInteractionListener listener { .structSize = Clicks::ItemInteractionListenerSize, .priority = 0, .callback = OnItemClick };

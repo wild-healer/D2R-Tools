@@ -1,5 +1,15 @@
 # Wild Healer's Charm Inventory 1.1.3: release texts
 
+## Test build 1.1.3-dev-1 (not released)
+
+```
+**Wild Healer's Charm Inventory 1.1.3-dev-1**
+
+**New**
+
+* starting_charms setting: a new character's first game moves the charms of the normal inventory into the charm inventory, where they fit. For mods that give a starting charm. On by default.
+```
+
 ## Patch notes
 
 ```
