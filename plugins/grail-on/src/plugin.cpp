@@ -10256,6 +10256,11 @@ struct Rework {
 };
 std::map<std::pair<int, int>, Rework> ReworkChecks; // (0 unique, 1 set, 2 runeword; row); guarded by Lock
 std::set<std::uint32_t>                          VersionChecked; // records whose ghost told whether they are older versions (this launch); guarded by Lock
+// Every stat ID a Properties row names in one of its stat columns. A stat no row
+// names can never be in an item's allowed set, yet the engine still puts some on
+// an item by itself (item_indesctructible on an indestructible one, poison_count
+// on one with poison damage): they are no evidence of an older version.
+std::set<int>                                      NamedStats; // guarded by Lock
 std::vector<bool>              EdRolls; // the item has a variable Enhanced Defense roll
 // The best defense stat (31) a copy can have, plain and ethereal: the base's
 // maxac (+1 with Enhanced Defense, as the game rolls it), x1.5 when ethereal,
@@ -10553,7 +10558,7 @@ bool OldVersion(int u, void* unit) {
 	}
 	if (!socketed)
 		for (const auto& [key, v] : own)
-			if (!found->second.allowed.count(key.first)) return old("not given by its row", key.first, key.second, v, 0, 0);
+			if (!found->second.allowed.count(key.first) && NamedStats.count(key.first)) return old("not given by its row", key.first, key.second, v, 0, 0);
 	// A set item's own bonuses, when its bonus lists are there.
 	if (!found->second.bonuses.empty())
 		if (const auto bonus = OwnStats(unit, 2); !bonus.empty()) {
@@ -10568,7 +10573,7 @@ bool OldVersion(int u, void* unit) {
 			std::set<int> given;
 			for (const auto& need : found->second.bonuses) given.insert(need.stat);
 			for (const auto& [key, v] : bonus)
-				if (!given.count(key.first) && !found->second.allowed.count(key.first)) return old("not given by its set bonuses", key.first, key.second, v, 0, 0);
+				if (!given.count(key.first) && !found->second.allowed.count(key.first) && NamedStats.count(key.first)) return old("not given by its set bonuses", key.first, key.second, v, 0, 0);
 		} else {
 			static int none = 0;
 			if (none++ < 5) Say(false, "grailon: %s: no set bonus list read, its set bonuses not judged", entry.name.c_str());
@@ -10605,6 +10610,15 @@ void BuildRolls(const D2RL::PluginContext* context) {
 	BestDefense.assign(Uniques.size(), {});
 	ReworkChecks.clear();
 	VersionChecked.clear(), Outdated.clear(), OldUnits.clear();
+	NamedStats.clear();
+	for (std::size_t p = 0; p < props.rowCount; ++p) {
+		const unsigned char* text = rows + p * props.rowSize;
+		for (int s = 0; s < 7; ++s) {
+			if (layout.stat + 2 * s + 2 > static_cast<int>(props.rowSize)) break;
+			const int stat = Field<std::uint16_t>(text, layout.stat + 2 * s);
+			if (stat != 0xFFFF) NamedStats.insert(stat);
+		}
+	}
 	for (std::size_t u = 0; u < Uniques.size(); ++u) {
 		const auto& entry = Uniques[u];
 		const auto& table = entry.runeword ? runes : entry.set ? sets : uniques;
